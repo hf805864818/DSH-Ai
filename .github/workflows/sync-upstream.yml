@@ -1,0 +1,92 @@
+name: Sync upstream
+
+on:
+  schedule:
+    # 每 3 天检查一次（按月内日期 1/4/7…28/31，月末间隔会略有浮动）
+    - cron: '23 2 */3 * *'
+  workflow_dispatch:
+    inputs:
+      build_after_sync:
+        description: '同步完成后触发一次全平台构建'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout mirror
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - name: Save mirror-only files
+        run: |
+          mkdir -p "$RUNNER_TEMP/mirror/.github/workflows"
+          cp .github/workflows/sync-upstream.yml "$RUNNER_TEMP/mirror/.github/workflows/"
+          cp MIRROR.md "$RUNNER_TEMP/mirror/MIRROR.md"
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/Chevey339/kelivo.git
+          git fetch --no-tags upstream '+refs/heads/*:refs/remotes/upstream/*'
+          git fetch --tags upstream
+          echo "UPSTREAM_SHA=$(git rev-parse refs/remotes/upstream/master)" >> "$GITHUB_ENV"
+          echo "BRANCH_COUNT=$(git for-each-ref --format='%(refname)' refs/remotes/upstream | wc -l)" >> "$GITHUB_ENV"
+
+      - name: Rebuild master from upstream
+        run: |
+          git config user.name "dsh-ai-mirror"
+          git config user.email "dsh-ai-mirror@users.noreply.github.com"
+          git checkout -B master refs/remotes/upstream/master
+          mkdir -p .github/workflows
+          cp "$RUNNER_TEMP/mirror/.github/workflows/sync-upstream.yml" .github/workflows/sync-upstream.yml
+          cp "$RUNNER_TEMP/mirror/MIRROR.md" MIRROR.md
+          python3 - <<'PY'
+          import datetime
+          import os
+          import re
+
+          path = 'MIRROR.md'
+          text = open(path, encoding='utf-8').read()
+          status = (
+              '<!--SYNC_STATUS-->\n'
+              f"最后同步：{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M} UTC · "
+              f"上游 `{os.environ['UPSTREAM_SHA'][:7]}` · 上游分支 {os.environ['BRANCH_COUNT']} 个"
+          )
+          if '<!--SYNC_STATUS-->' in text:
+              text = re.sub(r'<!--SYNC_STATUS-->[\s\S]*', status + '\n', text, count=1)
+          else:
+              text = text.rstrip() + '\n\n' + status + '\n'
+          open(path, 'w', encoding='utf-8').write(text)
+          PY
+          git add -A
+          git commit -m "mirror: sync upstream ${UPSTREAM_SHA:0:7}"
+
+      - name: Push mirror
+        run: |
+          git push --force origin master
+          for ref in $(git for-each-ref --format='%(refname:lstrip=3)' refs/remotes/upstream | grep -vx 'master'); do
+            git push --force origin "refs/remotes/upstream/${ref}:refs/heads/${ref}"
+          done
+          git push --force --tags origin
+
+      - name: Trigger build
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_after_sync }}
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          gh workflow run build-stable-47.yml --ref master \
+            -f build_android=true -f build_ios=true -f build_mac=true \
+            -f build_windows=true -f build_linux=true \
+            -f publish_release=false
